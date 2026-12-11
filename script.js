@@ -5,7 +5,9 @@
 
 const STORAGE_KEY = "studyBloomPlans";
 
-let plans = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+let plans = [];
+let plansReady = false;
+let saveQueue = Promise.resolve();
 
 let reminderSettings = JSON.parse(
     localStorage.getItem("studyBloomReminders") ||
@@ -25,6 +27,7 @@ const sortFilter = document.getElementById("sortFilter");
 const reminderToggle = document.getElementById("reminderToggle");
 const reminderMinutes = document.getElementById("reminderMinutes");
 const reminderMessage = document.getElementById("reminderMessage");
+const storageStatus = document.getElementById("storageStatus");
 
 const today = getLocalDate();
 
@@ -96,13 +99,70 @@ function getUrgency(plan) {
 // SAVE DATA
 // ==========================================
 
-function savePlans() {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(plans));
+function showStorageStatus(message) {
+    storageStatus.textContent = message;
+    storageStatus.classList.toggle("hidden", !message);
+}
+
+async function requestPlans(method, body) {
+    const response = await fetch("/api/plans", {
+        method,
+        headers: body ? { "Content-Type": "application/json" } : {},
+        body: body ? JSON.stringify(body) : undefined
+    });
+
+    const responseText = await response.text();
+    let result;
+
+    try {
+        result = responseText ? JSON.parse(responseText) : {};
+    } catch {
+        throw new Error("The server returned an invalid response.");
+    }
+
+    if (!response.ok) {
+        throw new Error(result.error || `Request failed (${response.status}).`);
+    }
+
+    return result;
+}
+
+async function initializePlans() {
+    showStorageStatus("Connecting to your planner...");
+
+    const legacyPlans = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+    const result = await requestPlans("GET");
+
+    plans = result.plans;
+
+    if (!result.hasData && legacyPlans.length > 0) {
+        const migrated = await requestPlans("PUT", { plans: legacyPlans });
+        plans = migrated.plans;
+    }
+
+    localStorage.removeItem(STORAGE_KEY);
+    plansReady = true;
+    showStorageStatus("");
 }
 
 function saveAll() {
-    savePlans();
     renderAll();
+
+    const snapshot = JSON.stringify(plans);
+    saveQueue = saveQueue.then(async () => {
+        const result = await requestPlans("PUT", {
+            plans: JSON.parse(snapshot)
+        });
+        plans = result.plans;
+        renderAll();
+        showStorageStatus("");
+    }).catch(error => {
+        console.error("Could not save plans to PostgreSQL:", error);
+        showStorageStatus(
+            "Your changes could not be saved to the database. Check your connection and try again."
+        );
+        alert("Your plans were not saved. Please check your connection and try again.");
+    });
 }
 
 // ==========================================
@@ -110,6 +170,8 @@ function saveAll() {
 // ==========================================
 
 function openModal(id = null) {
+    if (!plansReady) return;
+
     planForm.reset();
     document.getElementById("planId").value = "";
     document.getElementById("modalTitle").textContent =
@@ -796,6 +858,15 @@ document.getElementById("notificationButton").addEventListener(
 // START WEBSITE
 // ==========================================
 
-loadReminderSettings();
-renderAll();
-checkReminders();
+initializePlans()
+    .then(() => {
+        loadReminderSettings();
+        renderAll();
+        checkReminders();
+    })
+    .catch(error => {
+        console.error("Could not load plans from PostgreSQL:", error);
+        showStorageStatus(
+            "Could not connect to your planner database. Check the Netlify DATABASE_URL setting and database setup, then reload."
+        );
+    });
